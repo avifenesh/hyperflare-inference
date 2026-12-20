@@ -201,7 +201,9 @@ approval. The peer still needs rank zero's permission to serve.
 For a directory core on shared storage, parallel verification starts with the
 largest payloads. Each worker checks a complete payload against its signed
 digest. On Linux FUSE mounts, the device loader interleaves reads at similar
-offsets across companion files. This lets a multi-connection mount serve more
+offsets across companion files. Each group has at most one file per reader
+and staging slot. Readers share a direct descriptor per file and retain it
+through each positional read. This lets a multi-connection mount serve more
 than one file at a time. Keep the mount available through shutdown: waking a
 sleeping core can reread its weights. A packed single-file core cannot expose
 parallelism across companions.

@@ -6,6 +6,7 @@
 use super::*;
 use ring::{rand::SecureRandom, signature::KeyPair};
 
+#[derive(PartialEq, Eq)]
 pub struct Bf16Update {
     pub name: String,
     pub shape: Vec<u64>,
@@ -55,6 +56,7 @@ fn validate_view(view: &wire::PreparedWeightView, update: &Bf16Update) -> Result
     Ok(())
 }
 
+#[derive(PartialEq, Eq)]
 struct Patch<'a> {
     start: u64,
     end: u64,
@@ -162,6 +164,7 @@ fn rewrite_payload(
         .open(path)
         .map_err(|e| invalid(format!("create refit payload: {e}")))?;
     let mut input = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut output = ring::digest::Context::new(&ring::digest::SHA256);
     let mut writer = Writer::new(file, container::PAYLOAD_FORMAT)?;
     writer.add(
         COMPANION_TENSOR,
@@ -186,6 +189,7 @@ fn rewrite_payload(
                 }
                 dst.copy_from_slice(&p.update.replacement[span]);
             }
+            output.update(bytes);
             Ok(())
         })),
     )?;
@@ -193,9 +197,31 @@ fn rewrite_payload(
     if PayloadId::from_digest(input.finish()) != expected_id {
         return Err(invalid("source weight payload changed during refit"));
     }
-    container::Container::open(path)?
-        .tensor(COMPANION_TENSOR)?
-        .digest()
+    Ok(PayloadId::from_digest(output.finish()))
+}
+
+// All ranks can refer to a single content-addressed companion. Only ordinary
+// weight initializers can follow a refit; reject any other use before writing.
+fn validate_consumers(
+    body: &wire::RankBody,
+    own: PayloadId,
+    planned: &BTreeMap<PayloadId, Vec<Patch<'_>>>,
+) -> Result<()> {
+    body.try_visit_payload_uses(|usage| {
+        if let Some(slice) = usage.slice() {
+            let id = payload_id_from_bytes(&slice.payload_id)?;
+            if planned.contains_key(&id)
+                && (id != own
+                    || !matches!(usage, schema::RankPayloadUse::Initializer(_, Some(u))
+                        if u.role == wire::PayloadRole::Weights as i32))
+            {
+                return Err(invalid(
+                    "refit companion has an unsupported payload consumer",
+                ));
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Validate both cores with the same development publisher. The signed owner
@@ -295,47 +321,100 @@ pub fn refit_replicated(request: &RefitRequest<'_>) -> Result<()> {
     verify_stored_data(&files, &StartupProgress::stderr_rows())?;
     let owners = prepared_rank_owners(auth.ranks(), files)?;
     let mut locations = metadata.locations.clone();
+    let mut planned = BTreeMap::new();
+    let mut rank_payloads = Vec::new();
+    for (rank, prepared) in auth.ranks().iter().zip(&owners) {
+        let (old, patches) = plan(rank, prepared, request.updates)?;
+        if let Some(prior) = planned.get(&old) {
+            if prior != &patches {
+                return Err(invalid("shared refit companion has different rank edits"));
+            }
+        } else {
+            planned.insert(old, patches);
+        }
+        rank_payloads.push(old);
+    }
+    for (rank, &own) in auth.ranks().iter().zip(&rank_payloads) {
+        validate_consumers(rank, own, &planned)?;
+    }
+    let mut reserved: BTreeSet<_> = core.payloads.iter().map(|d| d.id.clone()).collect();
+    for asset in &core.assets {
+        if let Some(slice) = asset.payload.as_ref().and_then(|u| u.slice.as_ref()) {
+            reserved.insert(slice.payload_id.clone());
+        }
+    }
+    if let Some(engram) = &deployment.engram {
+        reserved.extend(engram_payload_ids(engram));
+    }
+    let mut companions = BTreeMap::new();
+    for &old in planned.keys() {
+        if reserved.contains(old.as_bytes().as_slice()) {
+            return Err(invalid("refit companion is also a core or engram payload"));
+        }
+        let loc = locations
+            .locations
+            .iter()
+            .find(|l| l.payload_id == old.as_bytes())
+            .ok_or_else(|| invalid("missing weight companion"))?;
+        if loc.file.is_empty() || loc.tensor != COMPANION_TENSOR {
+            return Err(invalid("refit requires standalone weight companions"));
+        }
+        container::validate_relative_path(&loc.file)?;
+        companions.insert(old, loc.file.clone());
+    }
+    let mut occupied: BTreeSet<_> = locations
+        .locations
+        .iter()
+        .map(|l| l.payload_id.clone())
+        .collect();
+    occupied.extend(reserved);
+    occupied.extend(deployment.payloads.iter().map(|d| d.id.clone()));
+    for rank in auth.ranks() {
+        occupied.extend(rank.payloads.iter().map(|d| d.id.clone()));
+    }
+    let mut replacements = BTreeMap::new();
     let mut written = BTreeSet::new();
     let staging = unique_staging(request.output, "refit")?;
     fs::create_dir(&staging).map_err(|e| invalid(format!("create refit staging: {e}")))?;
     let _guard = TempDirectory(staging.clone());
     let mut bodies = Vec::new();
-    for (rank, prepared) in auth.ranks().iter().zip(&owners) {
-        let (old, patches) = plan(rank, prepared, request.updates)?;
-        let mut body = rank.clone();
-        let loc = locations
-            .locations
-            .iter_mut()
-            .find(|l| l.payload_id == old.as_bytes())
-            .ok_or_else(|| invalid("missing weight companion"))?;
-        if loc.file.is_empty()
-            || loc.tensor != COMPANION_TENSOR
-            || !written.insert(loc.file.clone())
-        {
-            return Err(invalid(
-                "refit requires separate standalone weight companions",
-            ));
+    for (prepared, &old) in owners.iter().zip(&rank_payloads) {
+        if replacements.contains_key(old.as_bytes().as_slice()) {
+            continue;
         }
-        container::validate_relative_path(&loc.file)?;
+        let file = &companions[&old];
         let src = prepared
             .payloads
             .get(&old)
             .ok_or_else(|| invalid("missing refit payload"))?;
-        let new = rewrite_payload(src, old, &patches, &staging.join(&loc.file))?;
-        if new == old {
-            return Err(invalid("refit left the weight payload unchanged"));
+        let new = rewrite_payload(src, old, &planned[&old], &staging.join(file))?;
+        if !occupied.insert(new.as_bytes().to_vec()) {
+            return Err(invalid(
+                "refitted payload collides with an existing companion",
+            ));
         }
-        loc.payload_id = new.as_bytes().to_vec();
-        for desc in body.payloads.iter_mut().chain(&mut deployment.payloads) {
-            if desc.id == old.as_bytes() {
-                desc.id = loc.payload_id.clone();
-            }
+        written.insert(file.clone());
+        replacements.insert(old.as_bytes().to_vec(), new.as_bytes().to_vec());
+    }
+    let replace = |id: &mut Vec<u8>| {
+        if let Some(new) = replacements.get(id) {
+            id.clone_from(new);
+        }
+    };
+    for loc in &mut locations.locations {
+        replace(&mut loc.payload_id);
+    }
+    for desc in &mut deployment.payloads {
+        replace(&mut desc.id);
+    }
+    for rank in auth.ranks() {
+        let mut body = rank.clone();
+        for desc in &mut body.payloads {
+            replace(&mut desc.id);
         }
         for init in &mut body.initializers {
-            if let Some(s) = init.source.as_mut().and_then(|u| u.slice.as_mut())
-                && s.payload_id == old.as_bytes()
-            {
-                s.payload_id = loc.payload_id.clone();
+            if let Some(s) = init.source.as_mut().and_then(|u| u.slice.as_mut()) {
+                replace(&mut s.payload_id);
             }
         }
         let encoded = body.encode_to_vec();
@@ -447,6 +526,17 @@ mod tests {
         assert!(plan(&body, &rank, &[update("projection")]).is_ok());
         assert!(plan(&body, &rank, &[update("missing")]).is_err());
         assert!(plan(&body, &rank, &[update("projection"), update("projection")]).is_err());
+        let planned = BTreeMap::from([(id, Vec::new())]);
+        validate_consumers(&body, id, &planned).unwrap();
+        assert!(validate_consumers(&body, PayloadId::of(b"other"), &planned).is_err());
+        let mut shared = body.clone();
+        let mut source = shared.initializers[0].source.clone().unwrap();
+        source.slice.as_mut().unwrap().offset = 4;
+        shared.strided_initializers.push(wire::StridedInitializer {
+            source: Some(source),
+            ..Default::default()
+        });
+        assert!(validate_consumers(&shared, id, &planned).is_err());
         rank.owners.push(PreparedOwner {
             name: "alias".into(),
             ..owner

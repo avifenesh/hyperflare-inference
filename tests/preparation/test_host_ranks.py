@@ -4,6 +4,7 @@
 
 """Rank zero admits each peer rank once, from its own host, running rank zero's sources."""
 
+import contextlib
 import threading
 
 import pytest
@@ -29,14 +30,21 @@ def test_peer_payload_files_have_independent_lifetimes(tmp_path, failure):
             assert left.parent == cache and (left.stat().st_mode & 0o077) == 0
             (left / "payload").write_bytes(b"one")
             try:
-                with host_ranks._peer_payload_cache(stage, cached=True, core_cache=cache, export_staging=staging) as right:
+                disconnect = contextlib.ExitStack()
+                with host_ranks._peer_payload_cache(stage, cached=True, core_cache=cache, export_staging=staging,
+                                                    disconnect=disconnect) as right:
                     assert right != left
                     (right / "payload").write_bytes(b"two")
                     if failure:
+                        disconnect.close()
+                        assert not right.exists()
                         raise InterruptedError("peer disconnected")
             except InterruptedError:
                 assert failure
             assert not right.exists() and (left / "payload").read_bytes() == b"one"
+            right.mkdir()
+            disconnect.close()
+            assert right.exists()
         assert not left.exists() and graph.read_bytes() == b"compiled"
     finally:
         stage.close()

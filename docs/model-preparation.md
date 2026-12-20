@@ -139,7 +139,10 @@ checkpoint files and any ordering constraints. Use a full export for changes to
 geometry, packing, executable code or any value that affected graph construction.
 
 Each rank must have a contiguous, unaliased mapping for every requested owner
-in one standalone weight payload. The converter authenticates all ranks, checks
+in one standalone weight payload. Ranks sharing a companion must request the
+same edits at the same offsets. The converter writes that file once. It rejects
+non-weight consumers and output digests that collide with another payload.
+The converter authenticates all ranks, checks
 the stored payloads and compares the supplied original bytes on every rank.
 It streams each affected companion to a fresh file, preserves the captured
 executables, updates checkpoint metadata and signs a fresh core identity.

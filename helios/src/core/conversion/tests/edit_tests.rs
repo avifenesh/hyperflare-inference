@@ -92,6 +92,20 @@ fn key() -> signature::Ed25519KeyPair {
 
 #[test]
 fn refit_checks_owner_contents_and_keeps_graph_and_untouched_bytes() {
+    check_refit(None);
+}
+
+#[test]
+fn refit_shared_companion_across_two_ranks() {
+    check_refit(Some(b"abcd1234"));
+}
+
+#[test]
+fn refit_distinct_companions_across_two_ranks() {
+    check_refit(Some(b"efgh1234"));
+}
+
+fn check_refit(peer: Option<&[u8; 8]>) {
     let scratch = Scratch::new("refit");
     let signing = key();
     let public_key = signing.public_key().as_ref().try_into().unwrap();
@@ -109,8 +123,37 @@ fn refit_checks_owner_contents_and_keeps_graph_and_untouched_bytes() {
     view.nbytes = 4;
     view.offset = 4;
     view.sources[0].ranges[0].end = 2;
+    if peer.is_some() {
+        dep.payloads.append(&mut rank.payloads);
+    }
     let rank_bytes = rank.encode_to_vec();
     dep.ranks[0].body_digest = protect::sha256(&rank_bytes).to_vec();
+    let mut locations = meta.locations.clone();
+    let peer_bytes = peer.map(|bytes| {
+        dep.tensor_parallel = 2;
+        let mut second = rank.clone();
+        second.rank = 1;
+        second.resources[0].resource_id += 1;
+        if bytes != b"abcd1234" {
+            let id = PayloadId::of(bytes);
+            let file = "weights/peer.safetensors";
+            write_companion_file(&base.directory, file, bytes);
+            second.initializers[0].source = Some(use_of(id, 8, wire::PayloadRole::Weights));
+            dep.payloads.push(descriptor(id, bytes));
+            locations.locations.push(wire::PayloadLocation {
+                payload_id: id.as_bytes().to_vec(),
+                file: file.into(),
+                tensor: COMPANION_TENSOR.into(),
+                external_repository_id: 0,
+            });
+        }
+        let encoded = second.encode_to_vec();
+        dep.ranks.push(wire::RankCommitment {
+            rank: 1,
+            body_digest: protect::sha256(&encoded).to_vec(),
+        });
+        encoded
+    });
     dep.preparation = Some(runtime::PreparationManifest {
         version: crate::runtime_core::PREPARATION_MANIFEST_VERSION,
         recipe: "fixture".into(),
@@ -134,11 +177,14 @@ fn refit_checks_owner_contents_and_keeps_graph_and_untouched_bytes() {
     .unwrap();
     builder.deployment(0, dep_bytes).unwrap();
     builder.rank(0, 0, rank_bytes).unwrap();
+    if let Some(bytes) = peer_bytes {
+        builder.rank(0, 1, bytes).unwrap();
+    }
     let temp = base.directory.join("model-refit");
     let mut writer = Writer::new(File::create(&temp).unwrap(), container::PAYLOAD_FORMAT).unwrap();
     for (name, bytes) in [
         (reader::MANIFEST, builder.sign(&signing).unwrap()),
-        (reader::LOCATIONS, meta.locations.encode_to_vec()),
+        (reader::LOCATIONS, locations.encode_to_vec()),
         (
             "frontend.tokenizer",
             tensor_bytes(meta.primary(), "frontend.tokenizer"),
@@ -181,13 +227,14 @@ fn refit_checks_owner_contents_and_keeps_graph_and_untouched_bytes() {
     };
     let wrong = scratch.join("unrelated").join("fixture");
     let err = apply(&wrong, b"1234", b"5678", &[2], &signing).unwrap_err();
-    assert!(err.to_string().contains("base checkpoint differs"));
+    assert!(err.to_string().contains("base checkpoint differs"), "{err}");
     assert!(!output.exists());
     let attempt = |old: &[u8], new: &[u8], shape: &[u64], signer: &signature::Ed25519KeyPair| {
         apply(&scratch.join("fixture"), old, new, shape, signer)
     };
     assert!(attempt(b"1234", b"5678", &[2], &key()).is_err());
     assert!(attempt(b"abcd", b"5678", &[2], &signing).is_err());
+    assert!(attempt(b"1234", b"1234", &[2], &signing).is_err());
     assert!(attempt(b"1234", b"5678", &[1, 2], &signing).is_err());
     assert!(attempt(b"1234", &[0x80, 0x7f, 0, 0], &[2], &signing).is_err());
     assert!(!output.exists());
@@ -197,6 +244,19 @@ fn refit_checks_owner_contents_and_keeps_graph_and_untouched_bytes() {
         let ranks = authenticated_prepared_ranks(dir, 0, &publishers).unwrap();
         let payload = ranks[0].owners[0].source.unwrap().payload;
         assert_eq!(payload, PayloadId::of(content));
+        if let Some(bytes) = peer {
+            let mut expected = *bytes;
+            expected[4..].copy_from_slice(&content[4..]);
+            assert_eq!(ranks.len(), 2);
+            assert_eq!(
+                ranks[1].owners[0].source.unwrap().payload,
+                PayloadId::of(&expected)
+            );
+            assert_eq!(
+                dir.join("weights/peer.safetensors").exists(),
+                bytes != b"abcd1234"
+            );
+        }
         let path = dir.join("deployments/sm120-tp1/rank-0/graphs.safetensors");
         assert_eq!(
             tensor_bytes(&Container::open(&path).unwrap(), COMPANION_TENSOR),

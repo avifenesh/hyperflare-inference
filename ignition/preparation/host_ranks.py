@@ -1033,7 +1033,7 @@ def serve_peer_session(control, *, rank, gpu, config=None, checkpoint_token_file
 
 
 @contextlib.contextmanager
-def _peer_payload_cache(stage, *, cached, core_cache, export_staging):
+def _peer_payload_cache(stage, *, cached, core_cache, export_staging, disconnect=None):
     """Keep transient payloads on the cache volume and small graph resources on the staging volume."""
     if not cached:
         yield None
@@ -1041,8 +1041,25 @@ def _peer_payload_cache(stage, *, cached, core_cache, export_staging):
         yield Path(stage.path) / "peer-cache"
     else:
         Path(core_cache).mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".flare-peer-cache-", dir=core_cache) as directory:
-            yield Path(directory)
+        directory = tempfile.TemporaryDirectory(prefix=".flare-peer-cache-", dir=core_cache)
+        lock = threading.Lock()
+
+        def cleanup():
+            # The control watcher calls os._exit. If normal cleanup already
+            # started, wait for it to finish before the process exits.
+            nonlocal directory
+            with lock:
+                if directory is not None:
+                    directory.cleanup()
+                    directory = None
+
+        path = Path(directory.name)
+        if disconnect is not None:
+            disconnect.callback(cleanup)
+        try:
+            yield path
+        finally:
+            cleanup()
 
 
 def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, export_staging=None,
@@ -1058,6 +1075,7 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
     finished = threading.Event()
     owned_sources = []
     peer_lcm_atom_dir = [None]
+    cache_disconnect = contextlib.ExitStack()
 
     def _cleanup_peer_atom_dir():
         atom_path = peer_lcm_atom_dir[0]
@@ -1075,8 +1093,14 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
             )
         return peer_lcm_atom_dir[0]
 
-    _watch_until_closed([control], finished, "rank zero disconnected before shutdown",
-                        cleanup=lambda: ([source.close() for source in owned_sources], _cleanup_peer_atom_dir()))
+    def _disconnect():
+        with contextlib.suppress(OSError):
+            cache_disconnect.close()
+        _cleanup_peer_atom_dir()
+        for source in owned_sources:
+            source.close()
+
+    _watch_until_closed([control], finished, "rank zero disconnected before shutdown", cleanup=_disconnect)
     # Rank zero coordinates shutdown; a terminal interrupt must not end a peer mid-drain.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     source = source_scope = fabric = None
@@ -1179,7 +1203,7 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
                 # A peer never commits a model entry. Hold its files until the transfer releases all leases.
                 peer_cache = resources.enter_context(_peer_payload_cache(
                     native_stage, cached=settings.cache is not None, core_cache=core_cache,
-                    export_staging=export_staging))
+                    export_staging=export_staging, disconnect=cache_disconnect))
                 if progress is not None:
                     progress(f"exporting rank {rank}")
                 export_atom_dir = _ensure_peer_atom_dir() if settings.lcm_atom_dir is not None else None

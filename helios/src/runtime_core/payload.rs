@@ -179,6 +179,7 @@ struct IoPlan {
 pub(super) struct DeviceLoadPlan {
     chunks: Vec<Chunk>,
     plan: IoPlan,
+    companion_window: usize,
     /// Virtual-address `(start, end)` intervals of initialized non-weight spans eligible for
     /// pointer-table scanning during startup payload loading.
     scan_spans: Vec<(u64, u64)>,
@@ -189,6 +190,7 @@ impl DeviceLoadPlan {
     pub(super) fn empty() -> Self {
         Self {
             chunks: Vec::new(),
+            companion_window: 0,
             plan: IoPlan {
                 chunk_bytes: MIN_CHUNK,
                 scratch_chunk_bytes: MIN_CHUNK,
@@ -208,6 +210,7 @@ impl DeviceLoadPlan {
     ) -> Self {
         let chunk_bytes = nbytes.max(MIN_CHUNK);
         Self {
+            companion_window: 0,
             chunks: vec![Chunk {
                 file,
                 file_offset: 0,
@@ -2057,13 +2060,41 @@ fn fuse_source(file: &File) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn interleave_device_files(chunks: &mut [Chunk]) {
-    // Readers already finish out of order. Keep each destination and scan index
-    // with its source while distributing equal-offset reads across companions.
-    if let Some(first) = chunks.first()
-        && chunks.iter().any(|chunk| !Arc::ptr_eq(&first.file, &chunk.file))
-    {
-        chunks.sort_by_key(|chunk| chunk.file_offset);
+fn interleave_device_files(chunks: &mut [Chunk], window: usize) {
+    // Give each file one window, even when its chunks are far apart in the plan.
+    let mut files = std::collections::HashMap::new();
+    chunks.sort_by_cached_key(|chunk| {
+        let next = files.len();
+        let index = *files.entry(Arc::as_ptr(&chunk.file)).or_insert(next);
+        (index / window, chunk.file_offset)
+    });
+}
+
+// Only the producer updates this cache. Workers use positional reads and hold
+// their own Arc through the read, so eviction cannot invalidate an in-flight slot.
+#[derive(Default)]
+struct DirectWindow {
+    files: Vec<(usize, Arc<File>)>,
+}
+
+impl DirectWindow {
+    fn get(&mut self, file: &Arc<File>, window: usize) -> Result<Option<Arc<File>>> {
+        if window == 0 {
+            return Ok(None);
+        }
+        let key = Arc::as_ptr(file) as usize;
+        if let Some((_, handle)) = self.files.iter().find(|(id, _)| *id == key) {
+            return Ok(Some(handle.clone()));
+        }
+        if self.files.len() == window {
+            self.files.clear();
+        }
+        let handle = Arc::new(
+            crate::os::direct_reopen(file)
+                .map_err(|e| invalid(format!("open companion for direct I/O: {e}")))?,
+        );
+        self.files.push((key, handle.clone()));
+        Ok(Some(handle))
     }
 }
 
@@ -2079,16 +2110,27 @@ pub(super) fn collect_device_chunks<F: Files>(
     // A multi-connection SSHFS mount can serialize all reads of a single file.
     // Leave local disks and the mapped-host registration order alone.
     #[cfg(target_os = "linux")]
-    let chunks = {
-        let mut chunks = chunks;
-        if plan.slots > 1 && chunks.first().is_some_and(|chunk| fuse_source(&chunk.file)) {
-            interleave_device_files(&mut chunks);
+    let (chunks, companion_window) = {
+        let window = plan.slots.min(plan.readers);
+        if window > 1
+            && chunks.first().is_some_and(|chunk| {
+                chunks.iter().any(|c| !Arc::ptr_eq(&chunk.file, &c.file))
+                    && fuse_source(&chunk.file)
+            })
+        {
+            let mut chunks = chunks;
+            interleave_device_files(&mut chunks, window);
+            (chunks, window)
+        } else {
+            (chunks, 0)
         }
-        chunks
     };
+    #[cfg(not(target_os = "linux"))]
+    let companion_window = 0;
     Ok(DeviceLoadPlan {
         chunks,
         plan,
+        companion_window,
         scan_spans,
     })
 }
@@ -2179,7 +2221,7 @@ unsafe fn load_device_plan_inner(
         .map(|buffer| *buffer as usize)
         .collect();
     thread::scope(|scope| -> Result<()> {
-        let (work, available) = mpsc::sync_channel::<(usize, usize)>(count);
+        let (work, available) = mpsc::sync_channel::<(usize, usize, Option<Arc<File>>)>(count);
         let available = Arc::new(Mutex::new(available));
         let (ready, finished) = mpsc::sync_channel(count);
         for index in 0..readers {
@@ -2195,18 +2237,20 @@ unsafe fn load_device_plan_inner(
             thread::Builder::new()
                 .name(format!("flare-reader-{index}"))
                 .spawn_scoped(scope, move || {
-                    // Each reader thread holds at most one O_DIRECT descriptor at a time,
-                    // reopened from the already-pinned handle without pathname lookup.
+                    // Local reads keep one direct handle per reader. Interleaved
+                    // reads share a bounded window of direct handles from the producer.
                     let mut direct: Option<(usize, File)> = None;
                     loop {
-                        let Ok((slot, index)) = available.lock().unwrap().recv() else {
+                        let Ok((slot, index, shared)) = available.lock().unwrap().recv() else {
                             break;
                         };
                         let chunk = &chunks[index];
                         let result = (|| -> Result<()> {
                             phase.check_cancelled()?;
                             let key = Arc::as_ptr(&chunk.file) as usize;
-                            if !matches!(direct, Some((cached, _)) if cached == key) {
+                            if shared.is_none()
+                                && !matches!(direct, Some((cached, _)) if cached == key)
+                            {
                                 direct = None;
                                 let reopened =
                                     crate::os::direct_reopen(&chunk.file).map_err(|error| {
@@ -2216,7 +2260,9 @@ unsafe fn load_device_plan_inner(
                                     })?;
                                 direct = Some((key, reopened));
                             }
-                            let file = &direct.as_ref().unwrap().1;
+                            let file = shared
+                                .as_deref()
+                                .unwrap_or_else(|| &direct.as_ref().unwrap().1);
                             let (_, _, nbytes) = chunk.read_range();
                             // SAFETY: A slot has one reader and is returned only after its
                             // upload event completes; `buffers[slot]` owns at least `nbytes`
@@ -2255,9 +2301,15 @@ unsafe fn load_device_plan_inner(
                 .map_err(|e| e.to_string())?;
         }
         drop(ready);
+        let mut direct = DirectWindow::default();
+        let mut submit = |slot, index: usize| -> Result<()> {
+            let shared = direct.get(&chunks[index].file, device_plan.companion_window)?;
+            work.send((slot, index, shared))
+                .map_err(|e| invalid(e.to_string()))
+        };
         let mut next = 0;
         for slot in 0..count {
-            work.send((slot, next)).map_err(|e| e.to_string())?;
+            submit(slot, next)?;
             next += 1;
         }
         let mut inflight = VecDeque::new();
@@ -2386,7 +2438,7 @@ unsafe fn load_device_plan_inner(
             completed += 1;
             phase.advance_bytes(chunks[index].nbytes as u64);
             if next < chunks.len() {
-                work.send((slot, next)).map_err(|e| e.to_string())?;
+                submit(slot, next)?;
                 next += 1;
             }
         }
@@ -2469,8 +2521,15 @@ mod tests {
     fn interleaved_direct_reads_keep_payload_offsets_destinations_and_scan_spans() {
         let mut chunks = Vec::new();
         for (file_index, blocks) in [3, 1, 2].into_iter().enumerate() {
-            let path = std::env::temp_dir().join(format!("helios-interleave-{}-{file_index}", std::process::id()));
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+            let path = std::env::temp_dir().join(format!(
+                "helios-interleave-{}-{file_index}",
+                std::process::id()
+            ));
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
             let source = Arc::new(crate::os::direct_file(&path, false).unwrap());
             std::fs::remove_file(&path).unwrap();
             for block in 0..blocks {
@@ -2490,18 +2549,33 @@ mod tests {
             }
         }
         chunks[..3].reverse();
-        interleave_device_files(&mut chunks[..3]);
-        assert_eq!(chunks[0].file_offset, (2 * BLOCK + 7) as u64);
-        interleave_device_files(&mut chunks);
+        interleave_device_files(&mut chunks, 2);
         let mut buffer = Aligned([0; 3 * BLOCK]);
-        for (chunk, id) in chunks.iter().zip([0, 10, 20, 1, 21, 2]) {
-            let ChunkTarget::Contiguous { destination, scan_span, alloc_offset, .. } = &chunk.target else {
+        let mut direct = DirectWindow::default();
+        let mut handles = std::collections::BTreeMap::new();
+        for (chunk, id) in chunks.iter().zip([0, 10, 1, 2, 20, 21]) {
+            let handle = direct.get(&chunk.file, 2).unwrap().unwrap();
+            assert!(direct.files.len() <= 2);
+            let previous = handles.entry(id / 10).or_insert_with(|| handle.clone());
+            assert!(Arc::ptr_eq(&handle, previous));
+            let ChunkTarget::Contiguous {
+                destination,
+                scan_span,
+                alloc_offset,
+                ..
+            } = &chunk.target
+            else {
                 panic!("expected contiguous device upload");
             };
-            assert_eq!((*destination, *scan_span, *alloc_offset), ((id * BLOCK) as u64, Some(id), id * BLOCK));
-            let bytes = chunk.read(&chunk.file, &mut buffer.0).unwrap();
+            assert_eq!(
+                (*destination, *scan_span, *alloc_offset),
+                ((id * BLOCK) as u64, Some(id), id * BLOCK)
+            );
+            let bytes = chunk.read(&handle, &mut buffer.0).unwrap();
             assert_eq!(bytes, vec![id as u8; BLOCK - 7]);
         }
+        assert_eq!(handles.len(), 3);
+        assert!(direct.get(&chunks[0].file, 0).unwrap().is_none());
     }
 
     #[test]

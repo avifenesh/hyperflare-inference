@@ -94,6 +94,7 @@ class Channel:
         self.sent += 1
 
     def receive(self, expected=None):
+        """Return the header and bytes, or an owned bytearray for expected data frames."""
         header = _receive(self.connection)
         if len(header) > 65536:
             raise ValueError("checkpoint message header exceeds capacity")
@@ -452,6 +453,7 @@ class RemoteSource:
         return Path(path).resolve().relative_to(self.snapshot).as_posix()
 
     def read(self, name, offset, width, rows=1, stride=0):
+        """Return the requested rows as an independently owned bytearray."""
         if self.finished:
             raise RuntimeError("checkpoint reader has already drained")
         entry = self.files[relative_name(name)]
@@ -558,5 +560,5 @@ def read_small_tensor(manifest, name, *, limit):
         raise ValueError("remote scalar exceeds its declared read budget")
     if not tensor.nbytes:
         return torch.empty(tensor.shape, dtype=tensor_dtype(tensor.dtype), device="cpu")
-    content = bytearray(source.read(source.name(manifest.snapshot / tensor.shard), tensor.offset, tensor.nbytes))
+    content = source.read(source.name(manifest.snapshot / tensor.shard), tensor.offset, tensor.nbytes)
     return torch.frombuffer(content, dtype=tensor_dtype(tensor.dtype)).reshape(tensor.shape)
