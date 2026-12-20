@@ -156,6 +156,37 @@ def _gpu(index, free_gib=95, capability=(12, 0)):
                         96 * GIB, int(free_gib * GIB), capability)
 
 
+def test_unequal_weight_shards_limit_pages_in_device_order():
+    recipe = _recipe(ranks=(2,))
+    costs = replace(recipe.ranks[2], weight_offsets=(8 * GIB, -8 * GIB))
+    recipe = replace(recipe, ranks={2: costs})
+    cp = recipe.checkpoints[0]
+    gpus = (_gpu(0, 52), _gpu(1, 36))
+    plan = planning.fit(recipe, cp, gpus)
+    assert plan.rank_weights == (38 * GIB, 22 * GIB)
+    assert plan.to_dict()["rank_weights_bytes"] == list(plan.rank_weights)
+    assert plan.fits
+    for gpu, weight in zip(gpus, plan.rank_weights):
+        available = gpu.free_bytes - weight - plan.graph_bytes - plan.live_bytes - plan.headroom_bytes - plan.reserve_bytes
+        assert plan.page_bytes <= available < plan.page_bytes + costs.page_bytes
+    inverted = planning.fit(recipe, cp, gpus[::-1])
+    assert not inverted.fits and inverted.limiting_rank == 0
+    assert plan.free_bytes == gpus[0].free_bytes
+    assert plan.to_dict()["weights_bytes"] == 38 * GIB
+    assert plan.supply_bytes == gpus[0].free_bytes - plan.headroom_bytes - plan.reserve_bytes
+    reversed_gpus = (_gpu(0, 36), _gpu(1, 52), _gpu(2, 27))
+    auto = planning.plan(recipe, cp, reversed_gpus)
+    assert tuple(g.index for g in auto.gpus) == (1, 0)
+    assert auto.pages == plan.pages
+    with pytest.raises(planning.CapacityError, match="on rank 0"):
+        planning.plan(recipe, cp, reversed_gpus, selected=(0, 1))
+    with pytest.raises(ValueError, match="summing to zero"):
+        replace(costs, weight_offsets=(1, 0))
+    for offsets in ((0,), (31 * GIB, -31 * GIB)):
+        with pytest.raises(planning.UsageError, match="weight offsets"):
+            planning.fit(replace(recipe, ranks={2: replace(costs, weight_offsets=offsets)}), cp, gpus)
+
+
 def test_custom_parameter_hooks_validation_automatic_sizing_and_manifest(monkeypatch):
     monkeypatch.setattr("ignition.preparation.source_identity.source_identity", lambda: "test-source")
     unsupported = _recipe("plain", ranks=(1, 2, 4), parameters=ToyShardingParameters(

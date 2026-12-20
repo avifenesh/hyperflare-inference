@@ -128,6 +128,23 @@ are authoritative; use ordinary export after changing weight values or packing.
 exclusive with `--reuse-weights`). See
 [export flags](cli-design.md#31-ignition-command-line-flags).
 
+### Refitting replicated BF16 weights in a development core
+
+`ignition.preparation.core_snapshot.refit_replicated` creates a separate directory
+from a local, single-deployment core signed by the active development key. A
+recipe supplies the base directory as `source_checkpoint`, prepared owner names,
+shapes and the expected and replacement BF16 bytes in serving order. The base
+path must match the signed local preparation record. The caller checks shared
+checkpoint files and any ordering constraints. Use a full export for changes to
+geometry, packing, executable code or any value that affected graph construction.
+
+Each rank must have a contiguous, unaliased mapping for every requested owner
+in one standalone weight payload. The converter authenticates all ranks, checks
+the stored payloads and compares the supplied original bytes on every rank.
+It streams each affected companion to a fresh file, preserves the captured
+executables, updates checkpoint metadata and signs a fresh core identity.
+It verifies the staged directory before installing it. This path uses no GPU.
+
 ## Official model recipes
 
 Official recipes, export commands, hardware profiles, and qualification notes

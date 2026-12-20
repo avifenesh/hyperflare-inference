@@ -125,7 +125,8 @@ def tuning_devices(plan: planning.Plan, host: Host, flag: str | None) -> plannin
         owner = plan.gpus[position % count]
         if (gpu.name, gpu.capability) != (owner.name, owner.capability):
             raise UsageError("each tuning replica must match its corresponding serving GPU model and architecture")
-        minimum = (plan.fixed_bytes + plan.headroom_bytes + plan.reserve_bytes
+        minimum = (plan.rank_weights[position % count] + plan.graph_bytes + plan.live_bytes
+                   + plan.headroom_bytes + plan.reserve_bytes
                    + plan.minimum_pages * plan.costs.page_bytes)
         if gpu.free_bytes < minimum:
             raise UsageError(f"tuning GPU {gpu.index} needs at least {minimum >> 20} MiB free for a model replica")

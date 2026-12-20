@@ -527,6 +527,42 @@ fn export_payload_edit(
     .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+/// Refit explicitly named replicated BF16 weights of a local development deployment.
+#[pyfunction]
+fn export_refit_replicated(
+    py: Python<'_>,
+    source: String,
+    destination: String,
+    source_checkpoint: String,
+    checkpoint: String,
+    publisher: String,
+    profiles: String,
+    updates: Vec<(String, Vec<u64>, Vec<u8>, Vec<u8>)>,
+) -> PyResult<()> {
+    use helios_core::core::conversion::{Bf16Update, RefitRequest, refit_replicated};
+    let request: PublisherRequest = serde_json::from_str(&publisher)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let publishers = payload_publishers(&profiles)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    py.detach(|| -> Result<()> {
+        let publisher = request.publisher()?;
+        let updates = updates.into_iter().map(|(name, shape, expected, replacement)| Bf16Update {
+            name, shape, expected, replacement,
+        }).collect::<Vec<_>>();
+        refit_replicated(&RefitRequest {
+            source: Path::new(&source),
+            output: Path::new(&destination),
+            source_checkpoint: Path::new(&source_checkpoint),
+            checkpoint: Path::new(&checkpoint),
+            publishers: &publishers,
+            key: publisher.signing_key(),
+            updates: &updates,
+        })?;
+        Ok(())
+    })
+    .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
 /// Re-sign one payload core under a fresh identity, authenticating executables
 /// without recompression.
 #[pyfunction]
@@ -742,6 +778,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(export_payload_relocate, module)?)?;
     module.add_function(wrap_pyfunction!(export_payload_promote, module)?)?;
     module.add_function(wrap_pyfunction!(export_payload_edit, module)?)?;
+    module.add_function(wrap_pyfunction!(export_refit_replicated, module)?)?;
     module.add_function(wrap_pyfunction!(export_payload_convert_cache, module)?)?;
     Ok(())
 }

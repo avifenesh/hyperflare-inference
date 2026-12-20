@@ -325,15 +325,14 @@ impl PayloadFiles {
         workers: usize,
         progress: &(dyn Fn(u64) -> Result<()> + Sync),
     ) -> Result<()> {
-        let ids: Vec<&[u8]> = self.payloads.keys().map(Vec::as_slice).collect();
-        if ids.is_empty() {
+        if self.payloads.is_empty() {
             return Ok(());
         }
-        let workers = workers.max(1).min(ids.len());
+        let workers = workers.max(1).min(self.payloads.len());
         if workers == 1 {
             let mut buffer = vec![0u8; container::IO_CHUNK];
-            for id in ids {
-                verify_payload(self.payloads.get(id).expect("payload id from map"), id, &mut buffer, progress)?;
+            for (id, source) in self.iter() {
+                verify_payload(source, id, &mut buffer, progress)?;
             }
             return Ok(());
         }
@@ -343,9 +342,13 @@ impl PayloadFiles {
             atomic::{AtomicUsize, Ordering},
         };
 
+        // A worker owns a complete SHA-256 stream. Start the largest payloads
+        // first so a late large shard cannot leave the other readers idle.
+        let mut jobs: Vec<_> = self.iter().collect();
+        jobs.sort_by_key(|(_, source)| std::cmp::Reverse(source.len()));
         let cursor = AtomicUsize::new(0);
         let results = Mutex::new(
-            (0..ids.len())
+            (0..jobs.len())
                 .map(|_| None)
                 .collect::<Vec<Option<Result<()>>>>(),
         );
@@ -356,10 +359,9 @@ impl PayloadFiles {
                     let mut buffer = vec![0u8; container::IO_CHUNK];
                     loop {
                         let index = cursor.fetch_add(1, Ordering::Relaxed);
-                        let Some(id) = ids.get(index) else {
+                        let Some(&(id, source)) = jobs.get(index) else {
                             break;
                         };
-                        let source = self.payloads.get(*id).expect("payload id from map");
                         let result = verify_payload(source, id, &mut buffer, progress);
                         let failed = result.is_err();
                         results.lock().expect("verification result mutex")[index] = Some(result);
@@ -554,6 +556,28 @@ mod tests {
             .collect();
         entries.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
         entries
+    }
+
+    #[test]
+    fn parallel_verification_starts_the_largest_payloads_first() {
+        let directory = Directory::new();
+        let entries: Vec<_> = [7, 103, 41, 269, 5, 59].into_iter().map(|len| {
+            let bytes = vec![1; len];
+            (PayloadId::of(&bytes), bytes, false)
+        }).collect();
+        let files = payload_files(&directory, &entries);
+        let started = std::sync::Mutex::new(Vec::new());
+        // Each reader stops after the first chunk. Neither reader can
+        // acquire a second payload while the other thread is starting up.
+        let result = files.verify_with_workers_and_progress(2, &|count| {
+            started.lock().unwrap().push(count);
+            Err(crate::ExecutionError::LoadCancelled.into())
+        });
+        assert!(matches!(result, Err(crate::Error::Execution(crate::ExecutionError::LoadCancelled))));
+        let mut sizes = started.into_inner().unwrap();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [103, 269]);
+        files.verify_with_workers(2).unwrap();
     }
 
     #[test]

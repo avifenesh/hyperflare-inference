@@ -194,12 +194,13 @@ class RemoteWeightSession(DirectWeightSession):
                     super()._execute(record)
                     continue
                 os.ftruncate(self.buffer_write, len(content))
-                written = 0
-                while written < len(content):
-                    size = os.pwrite(self.buffer_write, content[written:], written)
-                    if size <= 0:
-                        raise OSError("checkpoint transfer buffer write did not advance")
-                    written += size
+                with memoryview(content) as block:
+                    written = 0
+                    while written < len(block):
+                        size = os.pwrite(self.buffer_write, block[written:], written)
+                        if size <= 0:
+                            raise OSError("checkpoint transfer buffer write did not advance")
+                        written += size
                 # The synchronous native reader owns all destination and buffer access until it returns.
                 super()._execute(record)
 

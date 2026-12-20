@@ -12,6 +12,37 @@ from ignition.preparation import host_ranks
 from ignition.preparation.host_ranks import HostRendezvous, knock
 
 
+@pytest.mark.parametrize("failure", [False, True])
+def test_peer_payload_files_have_independent_lifetimes(tmp_path, failure):
+    from pathlib import Path
+    from flare_heliopause import NativeExportStage
+
+    staging, cache = tmp_path / "graphs", tmp_path / "weights"
+    stage = NativeExportStage(None, staging, cache)
+    try:
+        graph = Path(stage.path) / "module.cubin"
+        graph.write_bytes(b"compiled")
+        assert graph.parent.parent == staging
+        with host_ranks._peer_payload_cache(stage, cached=False, core_cache=cache, export_staging=staging) as raw:
+            assert raw is None
+        with host_ranks._peer_payload_cache(stage, cached=True, core_cache=cache, export_staging=staging) as left:
+            assert left.parent == cache and (left.stat().st_mode & 0o077) == 0
+            (left / "payload").write_bytes(b"one")
+            try:
+                with host_ranks._peer_payload_cache(stage, cached=True, core_cache=cache, export_staging=staging) as right:
+                    assert right != left
+                    (right / "payload").write_bytes(b"two")
+                    if failure:
+                        raise InterruptedError("peer disconnected")
+            except InterruptedError:
+                assert failure
+            assert not right.exists() and (left / "payload").read_bytes() == b"one"
+        assert not left.exists() and graph.read_bytes() == b"compiled"
+    finally:
+        stage.close()
+    assert not graph.exists()
+
+
 def topology(boot):
     return {"host": boot, "boot_id": boot, "rdma": [],
             "gpu": {"name": "NVIDIA GB10", "uuid": f"GPU-{boot}", "total_bytes": 1 << 37,

@@ -176,6 +176,18 @@ def payload_edit(source, destination, *, publisher, profiles, served_model_name=
         served_model_name, chat_template)
 
 
+def refit_replicated(source, destination, checkpoint, updates, *, source_checkpoint, publisher, profiles):
+    """Verify and refit named, replicated BF16 owners in a separate local development directory."""
+    import flare_heliopause
+    if Path(destination).exists():
+        raise FileExistsError(destination)
+    if not Path(source_checkpoint).is_dir() or not Path(checkpoint).is_dir():
+        raise ValueError("refit requires the base and replacement checkpoint directories")
+    flare_heliopause.export_refit_replicated(
+        str(source), str(destination), str(Path(source_checkpoint).resolve()), str(Path(checkpoint).resolve()),
+        json.dumps(publisher.native_request), json.dumps(profiles), updates)
+
+
 def payload_form(source):
     """Classify a core as payload packed, payload directory, or legacy."""
     import flare_heliopause

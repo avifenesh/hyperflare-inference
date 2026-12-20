@@ -2045,6 +2045,28 @@ pub(super) unsafe fn load_mapped_host_chunks_with_unready(
     })
 }
 
+#[cfg(target_os = "linux")]
+fn fuse_source(file: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `file` remains open and the kernel fills the complete structure on success.
+    unsafe {
+        libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) == 0
+            && info.assume_init().f_type == libc::FUSE_SUPER_MAGIC
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn interleave_device_files(chunks: &mut [Chunk]) {
+    // Readers already finish out of order. Keep each destination and scan index
+    // with its source while distributing equal-offset reads across companions.
+    if let Some(first) = chunks.first()
+        && chunks.iter().any(|chunk| !Arc::ptr_eq(&first.file, &chunk.file))
+    {
+        chunks.sort_by_key(|chunk| chunk.file_offset);
+    }
+}
+
 /// Collect `Device` payload chunks and their runtime I/O plan before starting GPU uploads.
 pub(super) fn collect_device_chunks<F: Files>(
     owner: &NativeResources,
@@ -2054,6 +2076,16 @@ pub(super) fn collect_device_chunks<F: Files>(
 ) -> Result<DeviceLoadPlan> {
     let plan = tier_io_plan(files, core, ranks, Memory::Device)?;
     let (chunks, scan_spans) = collect_tier_chunks(owner, files, core, plan, Memory::Device)?;
+    // A multi-connection SSHFS mount can serialize all reads of a single file.
+    // Leave local disks and the mapped-host registration order alone.
+    #[cfg(target_os = "linux")]
+    let chunks = {
+        let mut chunks = chunks;
+        if plan.slots > 1 && chunks.first().is_some_and(|chunk| fuse_source(&chunk.file)) {
+            interleave_device_files(&mut chunks);
+        }
+        chunks
+    };
     Ok(DeviceLoadPlan {
         chunks,
         plan,
@@ -2432,6 +2464,45 @@ mod tests {
 
     #[repr(align(4096))]
     struct Aligned([u8; 3 * BLOCK]);
+
+    #[test]
+    fn interleaved_direct_reads_keep_payload_offsets_destinations_and_scan_spans() {
+        let mut chunks = Vec::new();
+        for (file_index, blocks) in [3, 1, 2].into_iter().enumerate() {
+            let path = std::env::temp_dir().join(format!("helios-interleave-{}-{file_index}", std::process::id()));
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+            let source = Arc::new(crate::os::direct_file(&path, false).unwrap());
+            std::fs::remove_file(&path).unwrap();
+            for block in 0..blocks {
+                let id = 10 * file_index + block;
+                file.write_all(&vec![id as u8; BLOCK]).unwrap();
+                chunks.push(Chunk {
+                    file: source.clone(),
+                    file_offset: (block * BLOCK) as u64 + 7,
+                    nbytes: BLOCK - 7,
+                    target: ChunkTarget::Contiguous {
+                        destination: (id * BLOCK) as u64,
+                        memory: Memory::Device,
+                        scan_span: Some(id),
+                        alloc_offset: id * BLOCK,
+                    },
+                });
+            }
+        }
+        chunks[..3].reverse();
+        interleave_device_files(&mut chunks[..3]);
+        assert_eq!(chunks[0].file_offset, (2 * BLOCK + 7) as u64);
+        interleave_device_files(&mut chunks);
+        let mut buffer = Aligned([0; 3 * BLOCK]);
+        for (chunk, id) in chunks.iter().zip([0, 10, 20, 1, 21, 2]) {
+            let ChunkTarget::Contiguous { destination, scan_span, alloc_offset, .. } = &chunk.target else {
+                panic!("expected contiguous device upload");
+            };
+            assert_eq!((*destination, *scan_span, *alloc_offset), ((id * BLOCK) as u64, Some(id), id * BLOCK));
+            let bytes = chunk.read(&chunk.file, &mut buffer.0).unwrap();
+            assert_eq!(bytes, vec![id as u8; BLOCK - 7]);
+        }
+    }
 
     #[test]
     fn direct_reads_preserve_unaligned_payloads_and_accept_partial_final_blocks() {

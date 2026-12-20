@@ -1032,6 +1032,19 @@ def serve_peer_session(control, *, rank, gpu, config=None, checkpoint_token_file
             pass
 
 
+@contextlib.contextmanager
+def _peer_payload_cache(stage, *, cached, core_cache, export_staging):
+    """Keep transient payloads on the cache volume and small graph resources on the staging volume."""
+    if not cached:
+        yield None
+    elif core_cache is None or export_staging is None or Path(core_cache) == Path(export_staging):
+        yield Path(stage.path) / "peer-cache"
+    else:
+        Path(core_cache).mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".flare-peer-cache-", dir=core_cache) as directory:
+            yield Path(directory)
+
+
 def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, export_staging=None,
                core_cache=None, kernel_cache=None,
                checkpoint_token_file="~/.config/flare/agent.token", identity=None):
@@ -1158,12 +1171,15 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
             native_stage = flare_heliopause.NativeExportStage(
                 None, export_staging, core_cache)
             core = None
+            resources = contextlib.ExitStack()
+            resources.callback(_cleanup_peer_atom_dir)
+            resources.callback(native_stage.close)
             try:
                 path = Path(native_stage.rank_path(rank))
-                # Peer hosts never commit a local model entry; capture transient blobs inside the
-                # export stage when rank zero uses the core cache, or stage raw files directly on
-                # cacheless throwaway child exports so `combine` does not require a cache root.
-                peer_cache = None if settings.cache is None else Path(native_stage.path) / "peer-cache"
+                # A peer never commits a model entry. Hold its files until the transfer releases all leases.
+                peer_cache = resources.enter_context(_peer_payload_cache(
+                    native_stage, cached=settings.cache is not None, core_cache=core_cache,
+                    export_staging=export_staging))
                 if progress is not None:
                     progress(f"exporting rank {rank}")
                 export_atom_dir = _ensure_peer_atom_dir() if settings.lcm_atom_dir is not None else None
@@ -1190,8 +1206,7 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
                 source.close_transport()
             finally:
                 core = None
-                native_stage.close()
-                _cleanup_peer_atom_dir()
+                resources.close()
             command = receive_object(control)
             if command != "close":
                 raise RuntimeError("exported peer rank only accepts close handoff")

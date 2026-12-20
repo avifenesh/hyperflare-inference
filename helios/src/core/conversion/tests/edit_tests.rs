@@ -91,6 +91,121 @@ fn key() -> signature::Ed25519KeyPair {
 }
 
 #[test]
+fn refit_checks_owner_contents_and_keeps_graph_and_untouched_bytes() {
+    let scratch = Scratch::new("refit");
+    let signing = key();
+    let public_key = signing.public_key().as_ref().try_into().unwrap();
+    let base = fixture_with_encoding(&scratch, b"abcd1234", 8, 0, false);
+    let meta = Metadata::open(&base.directory).unwrap();
+    let env = protect::envelope(&meta.envelope).unwrap();
+    let mut core = wire::CoreBody::decode(env.core_body.as_slice()).unwrap();
+    let mut dep = wire::DeploymentBody::decode(env.deployments[0].body.as_slice()).unwrap();
+    let mut rank = wire::RankBody::decode(env.ranks[0].body.as_slice()).unwrap();
+    let view = &mut rank.prepared_weights.as_mut().unwrap().views[0];
+    view.dtype = "bfloat16".into();
+    view.packing.as_mut().unwrap().format = "bfloat16".into();
+    view.element_bytes = 2;
+    view.shape = vec![2];
+    view.nbytes = 4;
+    view.offset = 4;
+    view.sources[0].ranges[0].end = 2;
+    let rank_bytes = rank.encode_to_vec();
+    dep.ranks[0].body_digest = protect::sha256(&rank_bytes).to_vec();
+    dep.preparation = Some(runtime::PreparationManifest {
+        version: crate::runtime_core::PREPARATION_MANIFEST_VERSION,
+        recipe: "fixture".into(),
+        source_identity: "test".into(),
+        checkpoint_repository: scratch.join("fixture").to_str().unwrap().into(),
+        local_checkpoint: true,
+        reproduction_args: vec!["ignition".into(), "export".into(), "fixture".into()],
+        ..Default::default()
+    });
+    let dep_bytes = dep.encode_to_vec();
+    core.deployments[0].body_digest = protect::sha256(&dep_bytes).to_vec();
+    let publisher = core.publisher.as_mut().unwrap();
+    publisher.namespace = "local-development".into();
+    publisher.official_source = "local-development".into();
+    publisher.development = true;
+    let mut builder = protect::EnvelopeBuilder::new(
+        core.encode_to_vec(),
+        public_key,
+        core.core_id.as_slice().try_into().unwrap(),
+    )
+    .unwrap();
+    builder.deployment(0, dep_bytes).unwrap();
+    builder.rank(0, 0, rank_bytes).unwrap();
+    let temp = base.directory.join("model-refit");
+    let mut writer = Writer::new(File::create(&temp).unwrap(), container::PAYLOAD_FORMAT).unwrap();
+    for (name, bytes) in [
+        (reader::MANIFEST, builder.sign(&signing).unwrap()),
+        (reader::LOCATIONS, meta.locations.encode_to_vec()),
+        (
+            "frontend.tokenizer",
+            tensor_bytes(meta.primary(), "frontend.tokenizer"),
+        ),
+    ] {
+        writer
+            .add(name, bytes.len() as u64, Source::Bytes(bytes))
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    drop(meta);
+    fs::rename(temp, base.directory.join("model.safetensors")).unwrap();
+    let publishers = [Publisher {
+        name: "Development".into(),
+        namespace: "local-development".into(),
+        public_key,
+        development: true,
+    }];
+    let output = scratch.join("refitted");
+    let checkpoint = scratch.join("retrained");
+    let apply = |base_path: &Path,
+                 old: &[u8],
+                 new: &[u8],
+                 shape: &[u64],
+                 signer: &signature::Ed25519KeyPair| {
+        refit_replicated(&RefitRequest {
+            source: &base.directory,
+            output: &output,
+            publishers: &publishers,
+            key: signer,
+            source_checkpoint: base_path,
+            checkpoint: &checkpoint,
+            updates: &[Bf16Update {
+                name: "layer-000".into(),
+                shape: shape.to_vec(),
+                expected: old.to_vec(),
+                replacement: new.to_vec(),
+            }],
+        })
+    };
+    let wrong = scratch.join("unrelated").join("fixture");
+    let err = apply(&wrong, b"1234", b"5678", &[2], &signing).unwrap_err();
+    assert!(err.to_string().contains("base checkpoint differs"));
+    assert!(!output.exists());
+    let attempt = |old: &[u8], new: &[u8], shape: &[u64], signer: &signature::Ed25519KeyPair| {
+        apply(&scratch.join("fixture"), old, new, shape, signer)
+    };
+    assert!(attempt(b"1234", b"5678", &[2], &key()).is_err());
+    assert!(attempt(b"abcd", b"5678", &[2], &signing).is_err());
+    assert!(attempt(b"1234", b"5678", &[1, 2], &signing).is_err());
+    assert!(attempt(b"1234", &[0x80, 0x7f, 0, 0], &[2], &signing).is_err());
+    assert!(!output.exists());
+    attempt(b"1234", b"5678", &[2], &signing).unwrap();
+    assert!(attempt(b"1234", b"5678", &[2], &signing).is_err());
+    for (dir, content) in [(&base.directory, b"abcd1234"), (&output, b"abcd5678")] {
+        let ranks = authenticated_prepared_ranks(dir, 0, &publishers).unwrap();
+        let payload = ranks[0].owners[0].source.unwrap().payload;
+        assert_eq!(payload, PayloadId::of(content));
+        let path = dir.join("deployments/sm120-tp1/rank-0/graphs.safetensors");
+        assert_eq!(
+            tensor_bytes(&Container::open(&path).unwrap(), COMPANION_TENSOR),
+            base.stored
+        );
+    }
+}
+
+#[test]
 fn frontend_edits_preserve_payloads_and_source_and_verify_signatures() {
     let scratch = Scratch::new("edit");
     let signing = key();

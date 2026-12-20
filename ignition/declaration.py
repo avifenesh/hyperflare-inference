@@ -206,6 +206,13 @@ class RankCosts:
     vision_bytes: int = 0
     vision_slot_bytes: int = 0
     image_state_row_bytes: int | None = None
+    # Signed byte differences from the mean weight allocation, in tensor-parallel rank order.
+    weight_offsets: tuple[int, ...] = ()
+
+    def __post_init__(self):
+        if (type(self.weight_offsets) is not tuple or any(type(n) is not int for n in self.weight_offsets)
+                or sum(self.weight_offsets)):
+            raise ValueError("rank weight offsets must be an integer tuple summing to zero")
 
     def with_image_slots(self, slots: int) -> "RankCosts":
         """Costs of a plan with `slots` image slots: the image row, and the vision storage as graph bytes."""

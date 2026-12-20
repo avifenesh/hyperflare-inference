@@ -189,11 +189,37 @@ pub fn edit(request: &EditRequest<'_>) -> Result<()> {
     let staging = unique_staging(request.output, "edit")?;
     fs::create_dir(&staging).map_err(|e| invalid(format!("create edit staging: {e}")))?;
     let _guard = TempDirectory(staging.clone());
+    write_edited_directory(
+        metadata,
+        &locations,
+        signed,
+        &staging,
+        removed_tensor,
+        replacement,
+        &BTreeSet::new(),
+    )?;
+    // Verification pins directory handles; release them before Windows publishes the tree.
+    drop(Verified::open(&staging, None)?);
+    crate::core::cache::synchronize(&staging)?;
+    crate::core::cache::rename_noreplace(&staging, request.output)
+        .map_err(|e| invalid(format!("publish edited core: {e}")))?;
+    sync_parent(request.output)
+}
+
+pub(super) fn write_edited_directory(
+    metadata: &Metadata,
+    locations: &wire::LocationSet,
+    signed: protection::SignedEnvelope,
+    staging: &Path,
+    removed_tensor: Option<String>,
+    replacement: Option<(String, Vec<u8>)>,
+    written: &BTreeSet<String>,
+) -> Result<()> {
     let root = metadata.path.parent().unwrap_or(Path::new("."));
     let files: BTreeSet<_> = locations
         .locations
         .iter()
-        .filter(|l| !l.file.is_empty())
+        .filter(|l| !l.file.is_empty() && !written.contains(&l.file))
         .map(|l| &l.file)
         .collect();
     for relative in files {
@@ -242,11 +268,5 @@ pub fn edit(request: &EditRequest<'_>) -> Result<()> {
         encoded_locations.len() as u64,
         Source::Bytes(encoded_locations),
     )?;
-    writer.finish()?;
-    // Verification pins directory handles; release them before Windows publishes the tree.
-    drop(Verified::open(&staging, None)?);
-    crate::core::cache::synchronize(&staging)?;
-    crate::core::cache::rename_noreplace(&staging, request.output)
-        .map_err(|e| invalid(format!("publish edited core: {e}")))?;
-    sync_parent(request.output)
+    writer.finish()
 }

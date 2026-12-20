@@ -7,6 +7,7 @@
 from array import array
 from contextlib import contextmanager
 import json
+import hmac
 import os
 import queue
 import socket
@@ -113,6 +114,53 @@ def test_only_selected_row_bytes_cross_the_wire(tmp_path):
         receiver = client.channel.connection
         transport._packet(receiver, b"prepared report")
         assert transport._receive(server.connection) == b"prepared report"
+
+
+@pytest.mark.parametrize("width,rows,stride", [(1, 32, 1), (32, 1, 0), (4, 4, 8), (2, 4, 0)])
+def test_row_geometry_preserves_requested_bytes(tmp_path, width, rows, stride):
+    with connected(tmp_path) as (client, _, start):
+        raw = bytes(range(32))
+        expected = b"".join(raw[i * stride:i * stride + width] for i in range(rows))
+        assert client.read("weights.safetensors", start, width, rows, stride) == expected
+
+
+def test_receive_fragmented_checkpoint_block():
+    payload = bytes(range(256)) * (transport.BLOCK_BYTES // 256)
+    left, right = socket.socketpair()
+    with left, right:
+        sender = threading.Thread(target=left.sendall, args=(payload,))
+        sender.start()
+        try:
+            assert transport._exact(right, len(payload)) == payload
+        finally:
+            right.close()
+            sender.join(5)
+        assert not sender.is_alive()
+
+
+def test_full_checkpoint_frames_match_wire_format_and_keep_independent_storage():
+    payload = bytes(range(256)) * (transport.BLOCK_BYTES // 256)
+    key = b"k" * 32
+    left, right = socket.socketpair()
+    with left, right:
+        root = transport.Channel(left, key, server=True)
+        peer = transport.Channel(right, key, server=False)
+        sender = threading.Thread(target=root.send, args=("data", payload))
+        sender.start()
+        try:
+            header = transport._receive(right)
+            assert json.loads(header) == {"kind": "data", "sequence": 0, "bytes": len(payload)}
+            assert transport._exact(right, len(payload)) == payload
+            assert transport._exact(right, 32) == hmac.digest(key, b"root" + header + payload, "sha256")
+        finally:
+            sender.join(5)
+        assert not sender.is_alive()
+        peer.received = 1
+        root.send("data", b"first")
+        _, first = peer.receive("data")
+        root.send("data", b"later")
+        _, second = peer.receive("data")
+        assert first == b"first" and second == b"later"
 
 
 def test_parallel_prefetch_is_bounded_and_drains_before_return(tmp_path):
@@ -344,10 +392,21 @@ def test_adapter_preserves_packed_rows_and_cpu_pointer_records(tmp_path, streams
         def execute(self, records):
             values = list(records)
             observed.append((values, None if values[4] == 2 else os.pread(values[0], values[2] * values[5], 0)))
+        pwrite = os.pwrite
+        writes = []
+
+        def short_write(fd, view, offset):
+            assert isinstance(view, memoryview)
+            writes.append((offset, len(view), view.obj))
+            return pwrite(fd, view[:3], offset)
+
         try:
-            with mock.patch("b12x.loader._checkpoint.DirectWeightSession._execute", execute):
+            with mock.patch("b12x.loader._checkpoint.DirectWeightSession._execute", execute), \
+                    mock.patch.object(os, "pwrite", short_write):
                 adapter._execute(array("Q", (0, start + 1, 2, 1000, 0, 4, 8, 4,
                                                0, 9000, 4, 2000, 2, 1, 0, 0)))
+            assert [(offset, size) for offset, size, _ in writes] == [(0, 8), (3, 5), (6, 2)]
+            assert all(buf is writes[0][2] for _, _, buf in writes)
             assert observed[0][1] == bytes((1, 2, 9, 10, 17, 18, 25, 26))
             assert observed[0][0][2:] == [2, 1000, 0, 4, 2, 4]
             assert observed[1][0] == [0, 9000, 4, 2000, 2, 1, 0, 0]

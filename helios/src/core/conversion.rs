@@ -30,6 +30,10 @@ use prost::Message;
 mod edit;
 #[cfg(feature = "frontend")]
 pub use edit::{EditRequest, edit};
+#[cfg(feature = "frontend")]
+mod refit;
+#[cfg(feature = "frontend")]
+pub use refit::{Bf16Update, RefitRequest, refit_replicated};
 
 use super::{
     PayloadId,

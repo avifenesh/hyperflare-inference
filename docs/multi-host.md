@@ -198,6 +198,14 @@ A peer that verifies early saves the approval to its trust store only after matc
 the plan and signed core identity. A failed join or rejected plan leaves no new
 approval. The peer still needs rank zero's permission to serve.
 
+For a directory core on shared storage, parallel verification starts with the
+largest payloads. Each worker checks a complete payload against its signed
+digest. On Linux FUSE mounts, the device loader interleaves reads at similar
+offsets across companion files. This lets a multi-connection mount serve more
+than one file at a time. Keep the mount available through shutdown: waking a
+sleeping core can reread its weights. A packed single-file core cannot expose
+parallelism across companions.
+
 ## Core sources
 
 Orbit accepts `ORG/NAME[@REVISION]`, a controller-local path, or `NODE:/absolute/path` (see
@@ -217,6 +225,12 @@ threshold); `ignition convert --form packed` writes one standalone file. Hardlin
 requires export output and `[paths] core_cache` on the same filesystem (see
 [core snapshots](cli-design.md#core-snapshots)); `--no-weights` requires matching cached
 payloads.
+
+On a joining peer, set `[paths] export_staging` to a low-latency directory for the many
+small graph and module files. When `core_cache` is a separate path, cached exports
+write the peer's temporary payload blobs in a private directory there. Both directories
+must remain writable until the transfer finishes. Cacheless exports keep raw payloads
+in `export_staging`. Only rank zero installs a model entry.
 
 ## Prepare the core
 
